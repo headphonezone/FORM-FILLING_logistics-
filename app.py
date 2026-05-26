@@ -288,7 +288,7 @@ with st.form('docx_form'):
         currency = st.selectbox('Currency', ['USD', 'SGD', 'GBP', 'EURO'])
         amount = st.number_input('Amount', min_value=0.0, step=0.01, format='%.2f')
         beneficiary_swift = st.selectbox('Beneficiary SWIFT', ben_df['beneficiary_swift'].dropna().astype(str).tolist())
-        payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance'])
+        payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance', '30% in advance'])
         description_goods = st.selectbox('Description of Goods', prod_df['description_goods'].dropna().astype(str).tolist())
 
     with col2:
