@@ -53,6 +53,7 @@ BENEFICIARY_COL_MAP = {
     'beneficiary_account_no': ['beneficiary_account_no', 'account_no', 'account number', 'beneficiary account number'],
     'beneficiary_bank_name_address': ['beneficiary_bank_name_address', 'bank name and address', 'beneficiary bank name address', 'bank_details'],
 }
+
 PRODUCT_COL_MAP = {
     'description_goods': ['description_goods', 'product', 'product_name', 'description of goods', 'description'],
     'hsn_code': ['hsn_code', 'hsn', 'hsn codes', 'hsn code'],
@@ -85,7 +86,8 @@ def get_google_credentials_and_sheet_id():
         creds = dict(st.secrets['gcp_service_account'])
     elif 'connections' in st.secrets and 'gsheets' in st.secrets['connections']:
         gs = dict(st.secrets['connections']['gsheets'])
-        cred_keys = ['type', 'project_id', 'private_key_id', 'private_key', 'client_email', 'client_id', 'auth_uri', 'token_uri', 'auth_provider_x509_cert_url', 'client_x509_cert_url', 'universe_domain']
+        cred_keys = ['type', 'project_id', 'private_key_id', 'private_key', 'client_email', 'client_id',
+                     'auth_uri', 'token_uri', 'auth_provider_x509_cert_url', 'client_x509_cert_url', 'universe_domain']
         creds = {k: gs[k] for k in cred_keys if k in gs}
         if 'spreadsheet' in gs and gs['spreadsheet']:
             m = re.search(r'/spreadsheets/d/([a-zA-Z0-9-_]+)', gs['spreadsheet'])
@@ -96,9 +98,9 @@ def get_google_credentials_and_sheet_id():
         sheet_id = st.secrets['gsheets']['spreadsheet_id']
 
     if not creds:
-        raise KeyError('No Google service account found in Streamlit secrets. Expected [google_service_account], [gcp_service_account], or [connections.gsheets].')
+        raise KeyError('No Google service account found in Streamlit secrets.')
     if not sheet_id:
-        raise KeyError('No spreadsheet_id found in secrets. Expected [gsheets].spreadsheet_id or [connections.gsheets].spreadsheet URL.')
+        raise KeyError('No spreadsheet_id found in secrets.')
 
     return creds, sheet_id
 
@@ -128,7 +130,7 @@ def load_master_data():
     ben_df = ben_df[ben_required].fillna('').astype(str)
     prod_df = prod_df[prod_required].fillna('').astype(str)
 
-    ben_df = ben_df[ben_df['beneficiary_swift'].str.strip() != '']
+    ben_df = ben_df[ben_df['beneficiary_account_no'].str.strip() != '']
     prod_df = prod_df[prod_df['description_goods'].str.strip() != '']
 
     return ben_df, prod_df
@@ -140,7 +142,8 @@ def add_one_month(d: date) -> date:
     if month > 12:
         month = 1
         year += 1
-    max_days = [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    max_days = [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28,
+                31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     day = min(d.day, max_days[month - 1])
     return date(year, month, day)
 
@@ -149,7 +152,9 @@ def amount_to_words(amount) -> str:
     n = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     integer = int(n)
     cents = int((n - integer) * 100)
-    ones = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN', 'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN']
+    ones = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE',
+            'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN', 'SIXTEEN',
+            'SEVENTEEN', 'EIGHTEEN', 'NINETEEN']
     tens = ['', '', 'TWENTY', 'THIRTY', 'FORTY', 'FIFTY', 'SIXTY', 'SEVENTY', 'EIGHTY', 'NINETY']
 
     def words(num):
@@ -172,12 +177,7 @@ def amount_to_words(amount) -> str:
 
 
 def currency_symbol(code: str) -> str:
-    return {
-        'USD': 'US$',
-        'SGD': 'SGD',
-        'GBP': 'GBP',
-        'EURO': 'EURO',
-    }.get(code, code)
+    return {'USD': 'US$', 'SGD': 'SGD', 'GBP': 'GBP', 'EURO': 'EURO'}.get(code, code)
 
 
 def format_amount(val) -> str:
@@ -190,10 +190,41 @@ def split_lines(value: str, count: int):
     return parts[:count]
 
 
+def split_bank_address(value: str):
+    text = str(value).strip()
+    if not text:
+        return ['', '', '']
+
+    raw_lines = [x.strip() for x in text.splitlines() if x.strip()]
+    if len(raw_lines) >= 3:
+        return raw_lines[:3]
+
+    parts = [x.strip() for x in text.replace('\n', ',').split(',') if x.strip()]
+    grouped = []
+    current = ''
+
+    for part in parts:
+        candidate = f"{current}, {part}" if current else part
+        if len(candidate) <= 40:
+            current = candidate
+        else:
+            if current:
+                grouped.append(current)
+            current = part
+
+    if current:
+        grouped.append(current)
+
+    grouped = grouped[:3]
+    grouped += [''] * (3 - len(grouped))
+    return grouped
+
+
 def build_payload(user_input: dict, ben_df: pd.DataFrame, prod_df: pd.DataFrame) -> dict:
-    ben_row = ben_df[ben_df['beneficiary_swift'] == user_input['beneficiary_swift']]
+    # Lookup by account number (dropdown selection)
+    ben_row = ben_df[ben_df['beneficiary_account_no'] == user_input['beneficiary_account_no']]
     if ben_row.empty:
-        raise ValueError('Selected beneficiary SWIFT not found in Beneficiary_Master')
+        raise ValueError('Selected account number not found in Beneficiary_Master')
     ben = ben_row.iloc[0].to_dict()
 
     prod_row = prod_df[prod_df['description_goods'] == user_input['description_goods']]
@@ -208,7 +239,7 @@ def build_payload(user_input: dict, ben_df: pd.DataFrame, prod_df: pd.DataFrame)
     form_year = form_dt.strftime('%Y')
 
     ben_name_lines = split_lines(ben['beneficiary_name_address'], 3)
-    ben_bank_lines = split_lines(ben['beneficiary_bank_name_address'], 3)
+    ben_bank_lines = split_bank_address(ben['beneficiary_bank_name_address'])
     amount = format_amount(user_input['amount'])
 
     payload = {
@@ -268,10 +299,11 @@ def render_docx(template_path: Path, context: dict) -> bytes:
     return bio.getvalue()
 
 
+# ── UI ──────────────────────────────────────────────────────────────────────
+
 st.title('SBI and A1 DOCX Generator')
 st.caption('Uses Google Sheets tabs Beneficiary_Master and Product_Master, then fills your Word templates with docxtpl.')
-
-st.info('Place your final templates in a local folder named templates with filenames SBI_template.docx and A1_template.docx.')
+st.info('Place your final templates in a folder named templates with filenames SBI_template.docx and A1_template.docx.')
 
 try:
     ben_df, prod_df = load_master_data()
@@ -280,6 +312,15 @@ except Exception as e:
     st.error(f'Failed to load Google Sheets masters: {e}')
     st.stop()
 
+# Build a label for the dropdown: "Account No  |  Beneficiary Name (first line)"
+def account_label(row):
+    name_first = str(row['beneficiary_name_address']).splitlines()[0].strip() if row['beneficiary_name_address'] else ''
+    return f"{row['beneficiary_account_no']}  |  {name_first}"
+
+ben_df['_dropdown_label'] = ben_df.apply(account_label, axis=1)
+account_options = ben_df['_dropdown_label'].tolist()
+account_no_list = ben_df['beneficiary_account_no'].tolist()
+
 with st.form('docx_form'):
     col1, col2 = st.columns(2)
 
@@ -287,7 +328,13 @@ with st.form('docx_form'):
         form_date = st.date_input('Form date', value=date.today())
         currency = st.selectbox('Currency', ['USD', 'SGD', 'GBP', 'EURO'])
         amount = st.number_input('Amount', min_value=0.0, step=0.01, format='%.2f')
-        beneficiary_swift = st.selectbox('Beneficiary SWIFT', ben_df['beneficiary_swift'].dropna().astype(str).tolist())
+
+        selected_label = st.selectbox(
+            'Beneficiary Account No.',
+            options=account_options,
+            help='Select account number — beneficiary details auto-filled from Google Sheets',
+        )
+
         payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance', '30% in advance'])
         description_goods = st.selectbox('Description of Goods', prod_df['description_goods'].dropna().astype(str).tolist())
 
@@ -295,7 +342,7 @@ with st.form('docx_form'):
         country_of_origin = st.text_input('Country of Origin')
         country_consigned = st.text_input('Country Consigned')
         port_of_loading = st.text_input('Port of Loading / Shipment / Airport of Departure')
-        invoice_no_date = st.text_input('SBI Invoice No. / underlying document No. and Date')
+        invoice_no_date = st.text_input('Invoice No. / Underlying Document No. and Date')
         a1_invoice_date = st.text_input('A1 Invoice Date (DD.MM.YY)')
         quantity = st.text_input('Quantity')
 
@@ -303,12 +350,16 @@ with st.form('docx_form'):
 
 if submitted:
     try:
+        # Resolve account_no from selected label
+        selected_idx = account_options.index(selected_label)
+        selected_account_no = account_no_list[selected_idx]
+
         payload = build_payload(
             {
                 'form_date': form_date,
                 'currency': currency,
                 'amount': amount,
-                'beneficiary_swift': beneficiary_swift,
+                'beneficiary_account_no': selected_account_no,
                 'payment_terms': payment_terms,
                 'description_goods': description_goods,
                 'country_of_origin': country_of_origin,
@@ -336,8 +387,6 @@ if submitted:
         st.success('Files generated successfully. Use the download buttons below.')
     except Exception as e:
         st.error(f'Generation failed: {e}')
-
-
 
 if 'generated_docs' in st.session_state:
     st.markdown('### Downloads')
