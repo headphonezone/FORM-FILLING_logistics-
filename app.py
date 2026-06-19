@@ -335,7 +335,7 @@ with st.form('docx_form'):
             help='Select account number — beneficiary details auto-filled from Google Sheets',
         )
 
-        payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance', '30% in advance'])
+        payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance', '30% in advance', '70% in advance'])
         description_goods = st.selectbox('Description of Goods', prod_df['description_goods'].dropna().astype(str).tolist())
 
     with col2:
