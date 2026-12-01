@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 from docxtpl import DocxTemplate
 
+from address_parts import name_and_address_lines, parse_address
 from sbi_pdf import build_sbi_fields, fill_sbi_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -344,7 +345,7 @@ except Exception as e:
 
 # Build a label for the dropdown: "Account No  |  Beneficiary Name (first line)"
 def account_label(row):
-    name_first = str(row['beneficiary_name_address']).splitlines()[0].strip() if row['beneficiary_name_address'] else ''
+    name_first = name_and_address_lines(row['beneficiary_name_address']).splitlines()[0] if row['beneficiary_name_address'] else ''
     return f"{row['beneficiary_account_no']}  |  {name_first}"
 
 ben_df['_dropdown_label'] = ben_df.apply(account_label, axis=1)
@@ -357,6 +358,23 @@ _pct = re.search(r'\d+', payment_terms)
 # previous advance payments only exist when part of the invoice is paid in advance (below 100%)
 needs_previous_advance = bool(_pct) and int(_pct.group(0)) < 100
 
+selected_label = st.selectbox(
+    'Beneficiary Account No.',
+    options=account_options,
+    help='Select account number — beneficiary details auto-filled from Google Sheets',
+)
+selected_ben = ben_df.iloc[account_options.index(selected_label)]
+# City / ZIP / country boxes: the sheet columns if filled, otherwise read from the address.
+# Anything the address does not give stays empty and has to be typed.
+_found = parse_address(selected_ben['beneficiary_name_address'])
+ben_defaults = {
+    'city': str(selected_ben.get('beneficiary_city', '')).strip() or _found['city'],
+    'zip': str(selected_ben.get('beneficiary_zip', '')).strip() or _found['zip'],
+    'country': str(selected_ben.get('beneficiary_country', '')).strip() or _found['country'],
+    'bank_country': str(selected_ben.get('beneficiary_bank_country', '')).strip(),
+}
+_acct_key = re.sub(r'\W+', '_', str(selected_ben['beneficiary_account_no']))  # new boxes per beneficiary
+
 with st.form('docx_form'):
     col1, col2 = st.columns(2)
 
@@ -364,12 +382,6 @@ with st.form('docx_form'):
         form_date = st.date_input('Form date', value=date.today())
         currency = st.selectbox('Currency', ['USD', 'SGD', 'GBP', 'EURO'])
         amount = st.number_input('Amount', min_value=0.0, step=0.01, format='%.2f')
-
-        selected_label = st.selectbox(
-            'Beneficiary Account No.',
-            options=account_options,
-            help='Select account number — beneficiary details auto-filled from Google Sheets',
-        )
 
         description_goods = st.selectbox('Description of Goods', prod_df['description_goods'].dropna().astype(str).tolist())
 
@@ -384,12 +396,14 @@ with st.form('docx_form'):
         incoterms_place = st.text_input('Incoterms Place (SBI, optional)')
         place_of_shipment = st.text_input('Place of Shipment / Dispatch (SBI, blank = same as Port of Loading)')
 
-    with st.expander('SBI extras: beneficiary city / ZIP / country (only if missing in the sheet)'):
-        e1, e2, e3, e4 = st.columns(4)
-        beneficiary_city = e1.text_input('Beneficiary City')
-        beneficiary_zip = e2.text_input('ZIP Code')
-        beneficiary_country = e3.text_input('State & Country')
-        beneficiary_bank_country = e4.text_input('Bank country name')
+    st.markdown('**SBI: beneficiary city / ZIP / country**')
+    st.caption('Filled automatically when the beneficiary has them. If a box is empty, please type it.')
+    e1, e2, e3, e4 = st.columns(4)
+    beneficiary_city = e1.text_input('Beneficiary City', value=ben_defaults['city'], key=f'ben_city_{_acct_key}')
+    beneficiary_zip = e2.text_input('ZIP Code', value=ben_defaults['zip'], key=f'ben_zip_{_acct_key}')
+    beneficiary_country = e3.text_input('State & Country', value=ben_defaults['country'], key=f'ben_country_{_acct_key}')
+    beneficiary_bank_country = e4.text_input('Bank country name (optional)', value=ben_defaults['bank_country'],
+                                             key=f'ben_bank_country_{_acct_key}')
 
     previous_advances = []
     if needs_previous_advance:

@@ -11,6 +11,8 @@ from pathlib import Path
 
 import fitz  # PyMuPDF
 
+from address_parts import name_and_address_lines
+
 # Values that never change between remittances (taken from the filled sample).
 SBI_FIXED = {
     'branch': 'ADAYAR',
@@ -188,7 +190,9 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
     amount = _amount_plain(user_input['amount'])
     form_date = _ddmmyyyy(form_dt)
 
-    name_lines = _sheet_lines(ben['beneficiary_name_address'], [w for _, w in BENEFICIARY_NAME_FIELDS],
+    # company name on the first line, the address from the second line
+    name_lines = _sheet_lines(name_and_address_lines(ben['beneficiary_name_address']),
+                              [w for _, w in BENEFICIARY_NAME_FIELDS],
                               'Beneficiary name & address', warnings)
     bank_lines = _sheet_lines(ben['beneficiary_bank_name_address'], [w for _, w in BENEFICIARY_BANK_FIELDS],
                               'Beneficiary bank name & address', warnings, comma_pack=True)
@@ -203,6 +207,14 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
     invoice_no = _clean(user_input['invoice_no_date'])
     invoice_date = _clean(user_input.get('a1_invoice_date'))
     invoice_text = f'{invoice_no} AND {invoice_date}' if invoice_date else invoice_no
+
+    # City / ZIP / country come from the app's boxes (pre-filled from the sheet / address there)
+    def _given(key):
+        return str(user_input.get(key) or ben.get(key) or '').strip()
+
+    ben_city = _given('beneficiary_city')
+    ben_zip = _given('beneficiary_zip')
+    ben_country = _given('beneficiary_country')
 
     f = {
         # ---- page 1 -------------------------------------------------------
@@ -227,9 +239,9 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
         'Email ID': fx['contact_email'],
         'Beneciary Bank SWIFTBIC CODE': _asis(ben['beneficiary_swift'], 11, 'Beneficiary SWIFT', warnings),
         'Beneciarys Account Number': _asis(ben['beneficiary_account_no'], 34, 'Beneficiary account no', warnings),
-        'Text10': str(user_input.get('beneficiary_city') or ben.get('beneficiary_city') or '').strip(),
-        'Text11': str(user_input.get('beneficiary_zip') or ben.get('beneficiary_zip') or '').strip(),
-        'Text12': str(user_input.get('beneficiary_country') or ben.get('beneficiary_country') or '').strip(),
+        'Text10': ben_city,
+        'Text11': ben_zip,
+        'Text12': ben_country,
         'Text13': str(user_input.get('beneficiary_bank_country') or ben.get('beneficiary_bank_country') or '').strip(),
         'CCY': ccy,
         'Amount': _fit(amount, 16, 'Amount', warnings),
@@ -279,7 +291,8 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
     for field, label in (('Text10', 'Beneficiary city'), ('Text11', 'Beneficiary ZIP code'),
                          ('Text12', 'Beneficiary state & country')):
         if not f[field]:
-            warnings.append(f'{label} is empty - add it in the sheet or in the "SBI extras" box, it is mandatory on the new form.')
+            warnings.append(f'{label} is empty - type it in the SBI city / ZIP / country boxes '
+                            f'(the form needs it).')
 
     # fields that are optional/blank should not be written at all
     return {k: v for k, v in f.items() if v not in ('', None)}, warnings
