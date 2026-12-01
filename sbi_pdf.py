@@ -86,6 +86,44 @@ def _wrap_into_rows(text: str, widths, rows: list) -> None:
         rem = rem[cut:].lstrip()
 
 
+def _flow_rows(items, widths, level: int) -> list:
+    """Lay the lines out over the box rows, closing up spaces only as far as needed.
+
+    level 0: text as written, broken at commas where possible
+    level 1: text as written, packed word by word
+    level 2: no space after commas
+    level 3: no spaces at all (rows are still broken between words, so words are never split)
+    """
+    rows: list = []
+    for idx, item in enumerate(items):
+        # the first line (company / bank name) is left as written whenever it fits its own row
+        lvl = 0 if idx == 0 and not rows and len(item) <= widths[0] else level
+        if lvl == 0:
+            _wrap_into_rows(item, widths, rows)
+            continue
+        if lvl >= 2:
+            item = re.sub(r',\s+', ',', item)
+        glue = '' if lvl == 3 else ' '
+        current = ''
+        for word in item.split():
+            width = widths[min(len(rows), len(widths) - 1)]
+            candidate = f'{current}{glue}{word}' if current else word
+            if len(candidate) <= width:
+                current = candidate
+                continue
+            if current:
+                rows.append(current)
+                width = widths[min(len(rows), len(widths) - 1)]
+            while len(word) > width:                      # a single word longer than a row
+                rows.append(word[:width])
+                word = word[width:]
+                width = widths[min(len(rows), len(widths) - 1)]
+            current = word
+        if current:
+            rows.append(current)
+    return rows
+
+
 def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = False):
     """Spread a sheet value over the form's box rows without changing the text.
 
@@ -110,9 +148,12 @@ def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = F
         if current:
             items.append(current)
 
-    rows: list = []
-    for item in items:
-        _wrap_into_rows(item, widths, rows)
+    # Try the text as written first. Only if it needs more rows than the form has, close up the spaces
+    # after commas, and then all spaces (the bank sample does the same), before giving up.
+    for level in (0, 1, 2, 3):
+        rows = _flow_rows(items, widths, level)
+        if len(rows) <= len(widths):
+            break
 
     if len(rows) > len(widths):
         warnings.append(f'"{label}" needs {len(rows)} lines but the form only has {len(widths)}; the last line '
