@@ -65,31 +65,59 @@ def _asis(value, max_len: int, label: str, warnings: list) -> str:
     return text
 
 
-def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = False):
-    """Spread a sheet value over the form's lines without changing the text.
+def _wrap_into_rows(text: str, widths, rows: list) -> None:
+    """Append `text` to `rows`, breaking it (at a comma or space) so each row fits its comb boxes."""
+    rem = text.strip()
+    while rem:
+        width = widths[min(len(rows), len(widths) - 1)]
+        if len(rem) <= width:
+            rows.append(rem)
+            return
+        cut = rem.rfind(',', 0, width)
+        if cut >= width * 0.4:
+            cut += 1                      # keep the comma on the line it ends
+        else:
+            cut = rem.rfind(' ', 0, width + 1)
+            if cut <= 0:
+                cut = width               # one very long word: hard split
+        rows.append(rem[:cut].rstrip())
+        rem = rem[cut:].lstrip()
 
-    Same rules the old Word version used: lines are kept as written in the sheet; only for the bank
-    address, when the sheet has fewer than 3 lines, the comma-separated parts are grouped onto lines.
+
+def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = False):
+    """Spread a sheet value over the form's box rows without changing the text.
+
+    Lines are kept as written in the sheet. For the bank address, when the sheet has fewer than 3
+    lines, the comma-separated parts are grouped onto lines (as the old Word version did). Anything
+    longer than a row continues on the next row, so every letter stays inside its own box.
     """
     raw = [x.strip() for x in str(value or '').splitlines() if x.strip()]
+    items = raw
     if comma_pack and len(raw) < len(widths):
-        parts = [x.strip() for x in ' , '.join(raw).replace('\n', ',').split(',') if x.strip()]
-        raw = []
+        parts = [x.strip() for x in ', '.join(raw).split(',') if x.strip()]
+        items = []
         current = ''
         for part in parts:
             candidate = f'{current}, {part}' if current else part
-            if len(candidate) <= widths[min(len(raw), len(widths) - 1)]:
+            if len(candidate) <= widths[min(len(items), len(widths) - 1)]:
                 current = candidate
             else:
                 if current:
-                    raw.append(current)
+                    items.append(current)
                 current = part
         if current:
-            raw.append(current)
-    if len(raw) > len(widths):
-        warnings.append(f'"{label}" has {len(raw)} lines but the form only has {len(widths)}; '
-                        f'the extra text was left out. Please check it.')
-    return [_asis(raw[i], w, f'{label} line {i + 1}', warnings) if i < len(raw) else '' for i, w in enumerate(widths)]
+            items.append(current)
+
+    rows: list = []
+    for item in items:
+        _wrap_into_rows(item, widths, rows)
+
+    if len(rows) > len(widths):
+        warnings.append(f'"{label}" needs {len(rows)} lines but the form only has {len(widths)}; the last line '
+                        f'holds the rest and is not in boxes. Please check it.')
+        rows = rows[:len(widths) - 1] + [' '.join(rows[len(widths) - 1:])]
+    rows += [''] * (len(widths) - len(rows))
+    return [_asis(rows[i], w, f'{label} line {i + 1}', warnings) for i, w in enumerate(widths)]
 
 
 def _amount_plain(value) -> str:
@@ -129,6 +157,25 @@ def amount_in_words(value) -> str:
     return out + ' ONLY'
 
 
+def _words_for_boxes(words: str, boxes: int, warnings: list) -> str:
+    """Fit the amount in words into its one row of boxes without ever cutting a word short.
+
+    Order: as written -> without spaces (like the bank sample) -> also without 'AND' -> also without
+    'ONLY'. If it still does not fit, the full wording is kept (shown as plain text) and a warning is raised.
+    """
+    candidates = [
+        words,
+        words.replace(' ', ''),
+        words.replace(' AND ', ' ').replace(' ', ''),
+        words.replace(' AND ', ' ').replace(' ONLY', '').replace(' ', ''),
+    ]
+    for c in candidates:
+        if len(c) <= boxes:
+            return c
+    warnings.append(f'Amount in words is too long for the {boxes} boxes, so it is shown as plain text: "{words}".')
+    return words
+
+
 def _ddmmyyyy(d) -> str:
     return d.strftime('%d%m%Y') if isinstance(d, date) else _clean(d).replace('.', '').replace('/', '')
 
@@ -149,7 +196,7 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
     words = amount_in_words(user_input['amount'])
     # never cut the amount in words: if it does not fit the 36 boxes even without spaces,
     # fill_sbi_pdf() writes it as plain (non-boxed) text instead.
-    words_fit = words if len(words.replace(' ', '')) > 36 else _fit(words, 36, 'Amount in words', warnings)
+    words_fit = _words_for_boxes(words, 36, warnings)
 
     terms = str(user_input.get('payment_terms', '')).strip()
     pct = re.search(r'\d+', terms)
