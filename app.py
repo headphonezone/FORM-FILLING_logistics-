@@ -9,9 +9,11 @@ import pandas as pd
 import streamlit as st
 from docxtpl import DocxTemplate
 
+from sbi_pdf import build_sbi_fields, fill_sbi_pdf
+
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / 'templates'
-SBI_TEMPLATE = TEMPLATE_DIR / 'SBI_template.docx'
+SBI_TEMPLATE = TEMPLATE_DIR / 'SBI_template.pdf'  # new SBI format is a fillable PDF
 A1_TEMPLATE = TEMPLATE_DIR / 'A1_template.docx'
 
 st.set_page_config(page_title='SBI / A1 Form Generator', layout='wide')
@@ -52,6 +54,15 @@ BENEFICIARY_COL_MAP = {
     'beneficiary_name_address': ['beneficiary_name_address', 'beneficiary name and address', 'beneficiary details', 'beneficiary'],
     'beneficiary_account_no': ['beneficiary_account_no', 'account_no', 'account number', 'beneficiary account number'],
     'beneficiary_bank_name_address': ['beneficiary_bank_name_address', 'bank name and address', 'beneficiary bank name address', 'bank_details'],
+}
+
+# Optional extra columns for the new SBI format (city / ZIP / country are separate boxes now).
+# Add them to Beneficiary_Master to have them filled automatically; otherwise type them in the app.
+BENEFICIARY_OPTIONAL_COL_MAP = {
+    'beneficiary_city': ['beneficiary_city', 'city', 'beneficiary city'],
+    'beneficiary_zip': ['beneficiary_zip', 'zip', 'zip code', 'zipcode', 'postal code', 'beneficiary zip'],
+    'beneficiary_country': ['beneficiary_country', 'country', 'state and country', 'state & country', 'beneficiary country'],
+    'beneficiary_bank_country': ['beneficiary_bank_country', 'bank country', 'beneficiary bank country'],
 }
 
 PRODUCT_COL_MAP = {
@@ -114,7 +125,7 @@ def load_master_data():
     ben_df = pd.DataFrame(sh.worksheet('Beneficiary_Master').get_all_records())
     prod_df = pd.DataFrame(sh.worksheet('Product_Master').get_all_records())
 
-    ben_df = rename_using_map(ben_df, BENEFICIARY_COL_MAP)
+    ben_df = rename_using_map(ben_df, {**BENEFICIARY_COL_MAP, **BENEFICIARY_OPTIONAL_COL_MAP})
     prod_df = rename_using_map(prod_df, PRODUCT_COL_MAP)
 
     ben_required = ['beneficiary_swift', 'beneficiary_name_address', 'beneficiary_account_no', 'beneficiary_bank_name_address']
@@ -127,7 +138,10 @@ def load_master_data():
     if missing_prod:
         raise ValueError(f'Missing Product_Master columns: {missing_prod}')
 
-    ben_df = ben_df[ben_required].fillna('').astype(str)
+    for col in BENEFICIARY_OPTIONAL_COL_MAP:
+        if col not in ben_df.columns:
+            ben_df[col] = ''
+    ben_df = ben_df[ben_required + list(BENEFICIARY_OPTIONAL_COL_MAP)].fillna('').astype(str)
     prod_df = prod_df[prod_required].fillna('').astype(str)
 
     ben_df = ben_df[ben_df['beneficiary_account_no'].str.strip() != '']
@@ -288,6 +302,22 @@ def build_payload(user_input: dict, ben_df: pd.DataFrame, prod_df: pd.DataFrame)
     return payload
 
 
+def build_sbi_pdf(user_input: dict, ben_df: pd.DataFrame, prod_df: pd.DataFrame):
+    """Fill the new fillable SBI PDF. Returns (pdf_bytes, warnings)."""
+    ben_row = ben_df[ben_df['beneficiary_account_no'] == user_input['beneficiary_account_no']]
+    if ben_row.empty:
+        raise ValueError('Selected account number not found in Beneficiary_Master')
+    prod_row = prod_df[prod_df['description_goods'] == user_input['description_goods']]
+    if prod_row.empty:
+        raise ValueError('Selected product not found in Product_Master')
+
+    form_dt = user_input['form_date']
+    values, warnings = build_sbi_fields(
+        user_input, ben_row.iloc[0].to_dict(), prod_row.iloc[0].to_dict(), form_dt, add_one_month(form_dt)
+    )
+    return fill_sbi_pdf(SBI_TEMPLATE, values), warnings
+
+
 def render_docx(template_path: Path, context: dict) -> bytes:
     if not template_path.exists():
         raise FileNotFoundError(f'Template not found: {template_path}')
@@ -301,9 +331,9 @@ def render_docx(template_path: Path, context: dict) -> bytes:
 
 # ── UI ──────────────────────────────────────────────────────────────────────
 
-st.title('SBI and A1 DOCX Generator')
-st.caption('Uses Google Sheets tabs Beneficiary_Master and Product_Master, then fills your Word templates with docxtpl.')
-st.info('Place your final templates in a folder named templates with filenames SBI_template.docx and A1_template.docx.')
+st.title('SBI (PDF) and A1 (DOCX) Generator')
+st.caption("Uses Google Sheets tabs Beneficiary_Master and Product_Master. SBI fills the bank's fillable PDF; A1 fills the Word template with docxtpl.")
+st.info('Templates live in the templates folder: SBI_template.pdf (fillable SBI form) and A1_template.docx.')
 
 try:
     ben_df, prod_df = load_master_data()
@@ -321,6 +351,12 @@ ben_df['_dropdown_label'] = ben_df.apply(account_label, axis=1)
 account_options = ben_df['_dropdown_label'].tolist()
 account_no_list = ben_df['beneficiary_account_no'].tolist()
 
+PAYMENT_TERMS = ['100% in Advance', 'Credit', '50% in advance', '30% in advance', '70% in advance']
+payment_terms = st.selectbox('Payment Terms', PAYMENT_TERMS)
+_pct = re.search(r'\d+', payment_terms)
+# previous advance payments only exist when part of the invoice is paid in advance (below 100%)
+needs_previous_advance = bool(_pct) and int(_pct.group(0)) < 100
+
 with st.form('docx_form'):
     col1, col2 = st.columns(2)
 
@@ -335,7 +371,6 @@ with st.form('docx_form'):
             help='Select account number — beneficiary details auto-filled from Google Sheets',
         )
 
-        payment_terms = st.selectbox('Payment Terms', ['100% in Advance', 'Credit', '50% in advance', '30% in advance', '70% in advance'])
         description_goods = st.selectbox('Description of Goods', prod_df['description_goods'].dropna().astype(str).tolist())
 
     with col2:
@@ -345,8 +380,29 @@ with st.form('docx_form'):
         invoice_no_date = st.text_input('Invoice No. / Underlying Document No. and Date')
         a1_invoice_date = st.text_input('A1 Invoice Date (DD.MM.YY)')
         quantity = st.text_input('Quantity')
+        incoterms = st.selectbox('Incoterms (SBI)', ['EX WORKS', 'FOB', 'FCA', 'CIF', 'CFR', 'CPT', 'CIP', 'DAP', 'DPU', 'DDP', 'FAS'])
+        incoterms_place = st.text_input('Incoterms Place (SBI, optional)')
+        place_of_shipment = st.text_input('Place of Shipment / Dispatch (SBI, blank = same as Port of Loading)')
 
-    submitted = st.form_submit_button('Generate DOCX files')
+    with st.expander('SBI extras: beneficiary city / ZIP / country (only if missing in the sheet)'):
+        e1, e2, e3, e4 = st.columns(4)
+        beneficiary_city = e1.text_input('Beneficiary City')
+        beneficiary_zip = e2.text_input('ZIP Code')
+        beneficiary_country = e3.text_input('State & Country')
+        beneficiary_bank_country = e4.text_input('Bank country name')
+
+    previous_advances = []
+    if needs_previous_advance:
+        with st.expander('SBI: previous advance payments made for the same invoice', expanded=True):
+            for i in range(1, 4):
+                r1, r2, r3 = st.columns(3)
+                prev_date = r1.text_input(f'Date {i} (DD.MM.YYYY)', key=f'prev_date_{i}')
+                prev_amount = r2.text_input(f'Amount {i}', key=f'prev_amount_{i}')
+                prev_ref = r3.text_input(f'Ref. No. {i}', key=f'prev_ref_{i}')
+                if prev_date.strip() or prev_amount.strip() or prev_ref.strip():
+                    previous_advances.append({'date': prev_date, 'amount': prev_amount, 'ref_no': prev_ref})
+
+    submitted = st.form_submit_button('Generate SBI and A1')
 
 if submitted:
     try:
@@ -354,26 +410,33 @@ if submitted:
         selected_idx = account_options.index(selected_label)
         selected_account_no = account_no_list[selected_idx]
 
-        payload = build_payload(
-            {
-                'form_date': form_date,
-                'currency': currency,
-                'amount': amount,
-                'beneficiary_account_no': selected_account_no,
-                'payment_terms': payment_terms,
-                'description_goods': description_goods,
-                'country_of_origin': country_of_origin,
-                'country_consigned': country_consigned,
-                'port_of_loading': port_of_loading,
-                'invoice_no_date': invoice_no_date,
-                'a1_invoice_date': a1_invoice_date,
-                'quantity': quantity,
-            },
-            ben_df,
-            prod_df,
-        )
+        user_input = {
+            'form_date': form_date,
+            'currency': currency,
+            'amount': amount,
+            'beneficiary_account_no': selected_account_no,
+            'payment_terms': payment_terms,
+            'description_goods': description_goods,
+            'country_of_origin': country_of_origin,
+            'country_consigned': country_consigned,
+            'port_of_loading': port_of_loading,
+            'invoice_no_date': invoice_no_date,
+            'a1_invoice_date': a1_invoice_date,
+            'quantity': quantity,
+            # SBI-only inputs (A1 does not use these)
+            'incoterms': incoterms,
+            'incoterms_place': incoterms_place,
+            'place_of_shipment': place_of_shipment,
+            'beneficiary_city': beneficiary_city,
+            'beneficiary_zip': beneficiary_zip,
+            'beneficiary_country': beneficiary_country,
+            'beneficiary_bank_country': beneficiary_bank_country,
+            'previous_advances': previous_advances,
+        }
 
-        sbi_bytes = render_docx(SBI_TEMPLATE, payload)
+        payload = build_payload(user_input, ben_df, prod_df)
+
+        sbi_bytes, sbi_warnings = build_sbi_pdf(user_input, ben_df, prod_df)
         a1_bytes = render_docx(A1_TEMPLATE, payload)
 
         safe_name = re.sub(r'[^A-Za-z0-9._-]+', '-', payload['invoice_no_date']).strip('-') or 'output'
@@ -382,6 +445,7 @@ if submitted:
             'sbi_bytes': sbi_bytes,
             'a1_bytes': a1_bytes,
             'safe_name': safe_name,
+            'warnings': sbi_warnings,
         }
 
         st.success('Files generated successfully. Use the download buttons below.')
@@ -389,15 +453,17 @@ if submitted:
         st.error(f'Generation failed: {e}')
 
 if 'generated_docs' in st.session_state:
+    for msg in st.session_state['generated_docs'].get('warnings', []):
+        st.warning(msg)
     st.markdown('### Downloads')
     d1, d2 = st.columns(2)
     with d1:
         st.download_button(
-            'Download SBI DOCX',
+            'Download SBI PDF',
             data=st.session_state['generated_docs']['sbi_bytes'],
-            file_name=f"SBI_{st.session_state['generated_docs']['safe_name']}.docx",
-            mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            key='download_sbi_docx',
+            file_name=f"SBI_{st.session_state['generated_docs']['safe_name']}.pdf",
+            mime='application/pdf',
+            key='download_sbi_pdf',
         )
     with d2:
         st.download_button(

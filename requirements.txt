@@ -3,3 +3,4 @@ pandas
 gspread
 docxtpl
 python-docx
+pymupdf
