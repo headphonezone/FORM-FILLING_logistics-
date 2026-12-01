@@ -11,7 +11,7 @@ from pathlib import Path
 
 import fitz  # PyMuPDF
 
-from address_parts import name_and_address_lines
+from address_parts import name_and_address_lines, strip_trailing_country
 
 # Values that never change between remittances (taken from the filled sample).
 SBI_FIXED = {
@@ -86,81 +86,239 @@ def _wrap_into_rows(text: str, widths, rows: list) -> None:
         rem = rem[cut:].lstrip()
 
 
-def _flow_rows(items, widths, level: int) -> list:
-    """Lay the lines out over the box rows, closing up spaces only as far as needed.
+def _row_variant(words, width):
+    """(text, cost) for one row. `words` is a list of (text, fixed, attached); fixed words (the company
+    name) are never changed, and `attached` pieces were written without a space after a comma. Spaces are
+    kept as written (cost 0); if the row is too long, the space after commas is closed up (cost 1), then all
+    spaces between non-fixed words (cost 3). None if it still does not fit."""
+    def build(level):
+        out = words[0][0]
+        for (prev, prev_fixed, _), (word, word_fixed, attached) in zip(words, words[1:]):
+            glue = ' '
+            if attached or (not prev_fixed and not word_fixed
+                            and (level >= 3 or (level >= 1 and prev.endswith(',')))):
+                glue = ''
+            out += glue + word
+        return out
 
-    level 0: text as written, broken at commas where possible
-    level 1: text as written, packed word by word
-    level 2: no space after commas
-    level 3: no spaces at all (rows are still broken between words, so words are never split)
+    for cost, level in ((0, 0), (1, 1), (3, 3)):
+        text = build(level)
+        if len(text) <= width:
+            return text, cost
+    return None
+
+
+def _pack(words, item_start, widths):
+    """Choose the line breaks that need the least closing-up of spaces (dynamic programming).
+
+    `item_start[i]` is True when word i begins a new sheet line, which then also begins a new row.
+    Returns the rows, or None if the words do not fit into the form's rows.
     """
-    rows: list = []
+    n, max_rows = len(words), len(widths)
+    if n == 0:
+        return []
+    inf = float('inf')
+    best = [[(inf, -1)] * (n + 1) for _ in range(max_rows + 1)]   # best[rows used][words placed]
+    best[0][0] = (0, -1)
+    text_of = {}
+    starts = [0]                                   # starts[m] = how many of the first m words begin a line
+    for flag in item_start:
+        starts.append(starts[-1] + (1 if flag else 0))
+    for r in range(1, max_rows + 1):
+        width = widths[r - 1]
+        for i in range(1, n + 1):
+            chars = 0
+            for j in range(i - 1, -1, -1):
+                chars += len(words[j][0])
+                if chars > width:                                   # even with no spaces this cannot fit
+                    break
+                if starts[i] - starts[j + 1] > 0:                   # a row cannot span two sheet lines
+                    break
+                if best[r - 1][j][0] == inf:
+                    continue
+                variant = _row_variant(words[j:i], width)
+                if variant is None:
+                    continue
+                total = best[r - 1][j][0] + variant[1]
+                if total < best[r][i][0]:
+                    best[r][i] = (total, j)
+                    text_of[(r, i)] = variant[0]
+    candidates = [(best[r][n][0], r) for r in range(1, max_rows + 1) if best[r][n][0] < inf]
+    if not candidates:
+        return None
+    _, r = min(candidates)
+    rows, i = [], n
+    while r > 0:
+        rows.append(text_of[(r, i)])
+        i = best[r][i][1]
+        r -= 1
+    return rows[::-1]
+
+
+def _flow_adaptive(items, widths, fixed_first: bool, continuous: bool):
+    """Pack the sheet lines into the box rows, closing up spaces only in the rows that need it.
+    `fixed_first`: the first line (the company name) is never changed. `continuous`: the address may
+    continue on the same row where the name ends instead of starting a new row."""
+    max_width = max(widths)
+    words, item_start = [], []
     for idx, item in enumerate(items):
-        # the first line (company / bank name) is left as written whenever it fits its own row
-        lvl = 0 if idx == 0 and not rows and len(item) <= widths[0] else level
-        if lvl == 0:
-            _wrap_into_rows(item, widths, rows)
+        fixed = fixed_first and idx == 0
+        first = not continuous or idx == 0
+        for chunk in item.split():
+            # a chunk written without spaces may still be broken after a comma (row ends with the comma)
+            pieces = [chunk] if fixed else re.findall(r'[^,]+,?|,', chunk)
+            for n, piece in enumerate(pieces):
+                attached = n > 0
+                while len(piece) > max_width:                     # a piece longer than any row
+                    words.append((piece[:max_width], fixed, attached))
+                    item_start.append(first)
+                    first = False
+                    attached = True
+                    piece = piece[max_width:]
+                words.append((piece, fixed, attached))
+                item_start.append(first)
+                first = False
+    return _pack(words, item_start, widths)
+
+
+def _layout(items, widths, fixed_first: bool):
+    """Fit the lines into the box rows: text as written first; then closing up spaces row by row (never in a
+    fixed name); then letting the address continue straight after the name instead of a new row."""
+    rows: list = []
+    for item in items:
+        _wrap_into_rows(item, widths, rows)
+    if len(rows) <= len(widths):
+        return rows
+    for continuous in (False, True):
+        rows = _flow_adaptive(items, widths, fixed_first, continuous)
+        if rows is not None:
+            return rows
+    return None
+
+
+def _fit_rows(items, raw, widths, label: str, warnings: list, protect: str):
+    """Return (rows, country_removed_from_text).
+
+    Nothing is ever abbreviated. If the text does not fit as written, spaces are closed up row by row (never
+    in the company name), the address may continue right after the name, and a country at the end is left
+    out of the lines (it has its own box). If it still does not fit, whatever does not fit the boxes is cut
+    off at the end (the company name is only touched when the name alone is longer than all the boxes), and
+    the app says what was cut.
+
+    protect='all': the first line (company name) is never changed.
+    """
+    fixed_first = protect == 'all'
+    rows = _layout(items, widths, fixed_first)
+    if rows is not None:
+        return rows, ''
+
+    # a country at the end already has its own box on the form, so leave it out of the lines
+    items = list(raw)
+    removed = ''
+    if len(items) > 1 or not protect:
+        stripped, country = strip_trailing_country(items[-1])
+        if country:
+            removed = country
+            items = items[:-1] + ([stripped] if stripped else [])
+            rows = _layout(items, widths, fixed_first)
+            if rows is not None:
+                warnings.append(f'"{label}": the country {country} was left out of the lines to make it fit '
+                                f'(it is in the country box).')
+                return rows, removed
+
+    # cut off the end: find the most text (from the start) that still fits the boxes
+    def head(k):
+        out, left = [], k
+        for text in items:
+            if left <= 0:
+                break
+            piece = text[:left].rstrip()
+            if piece:
+                out.append(piece)
+            left -= len(text)
+        return out
+
+    lo, hi = 0, sum(len(t) for t in items)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _layout(head(mid), widths, fixed_first) is not None:
+            lo = mid
+        else:
+            hi = mid - 1
+    kept = head(lo)
+    rows = _layout(kept, widths, fixed_first) if kept else []
+    left, rest = lo, []
+    for text in items:
+        if left >= len(text):
+            left -= len(text)
             continue
-        if lvl >= 2:
-            item = re.sub(r',\s+', ',', item)
-        glue = '' if lvl == 3 else ' '
-        current = ''
-        for word in item.split():
-            width = widths[min(len(rows), len(widths) - 1)]
-            candidate = f'{current}{glue}{word}' if current else word
-            if len(candidate) <= width:
-                current = candidate
-                continue
-            if current:
-                rows.append(current)
-                width = widths[min(len(rows), len(widths) - 1)]
-            while len(word) > width:                      # a single word longer than a row
-                rows.append(word[:width])
-                word = word[width:]
-                width = widths[min(len(rows), len(widths) - 1)]
-            current = word
-        if current:
-            rows.append(current)
-    return rows
+        rest.append(text[left:])
+        left = 0
+    warnings.append(f'"{label}" is longer than the boxes, so the end was cut off: "{" ".join(rest).strip()}". '
+                    f'The company name was not shortened.')
+    return rows or [], removed
 
 
-def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = False):
-    """Spread a sheet value over the form's box rows without changing the text.
+def _sheet_lines(value, widths, label: str, warnings: list, comma_pack: bool = False, protect: str = ''):
+    """Spread a sheet value over the form's box rows.
 
-    Lines are kept as written in the sheet. For the bank address, when the sheet has fewer than 3
-    lines, the comma-separated parts are grouped onto lines (as the old Word version did). Anything
-    longer than a row continues on the next row, so every letter stays inside its own box.
+    Lines are kept as written in the sheet. For the bank address, when the sheet has fewer than 3 lines,
+    the comma-separated parts are grouped onto lines (as the old Word version did). Long lines continue on
+    the next row, so every letter stays inside its own box. See _fit_rows for what happens if it is still
+    too long. Returns (lines, country_removed_from_the_lines).
     """
     raw = [x.strip() for x in str(value or '').splitlines() if x.strip()]
     items = raw
     if comma_pack and len(raw) < len(widths):
-        parts = [x.strip() for x in ', '.join(raw).split(',') if x.strip()]
-        items = []
-        current = ''
-        for part in parts:
-            candidate = f'{current}, {part}' if current else part
-            if len(candidate) <= widths[min(len(items), len(widths) - 1)]:
-                current = candidate
-            else:
-                if current:
-                    items.append(current)
-                current = part
-        if current:
-            items.append(current)
+        items = _regroup(raw, widths)
 
-    # Try the text as written first. Only if it needs more rows than the form has, close up the spaces
-    # after commas, and then all spaces (the bank sample does the same), before giving up.
-    for level in (0, 1, 2, 3):
-        rows = _flow_rows(items, widths, level)
-        if len(rows) <= len(widths):
-            break
-
-    if len(rows) > len(widths):
-        warnings.append(f'"{label}" needs {len(rows)} lines but the form only has {len(widths)}; the last line '
-                        f'holds the rest and is not in boxes. Please check it.')
-        rows = rows[:len(widths) - 1] + [' '.join(rows[len(widths) - 1:])]
+    rows, removed_country = _fit_rows(items, raw, widths, label, warnings, protect)
     rows += [''] * (len(widths) - len(rows))
-    return [_asis(rows[i], w, f'{label} line {i + 1}', warnings) for i, w in enumerate(widths)]
+    return [rows[i] for i in range(len(widths))], removed_country
+
+
+def _regroup(lines, widths):
+    """Group the comma separated parts of `lines` onto rows (the old Word version's rule)."""
+    parts = [x.strip() for x in ', '.join(lines).split(',') if x.strip()]
+    out, current = [], ''
+    for part in parts:
+        candidate = f'{current}, {part}' if current else part
+        if len(candidate) <= widths[min(len(out), len(widths) - 1)]:
+            current = candidate
+        else:
+            if current:
+                out.append(current)
+            current = part
+    if current:
+        out.append(current)
+    return out
+
+
+def layout_beneficiary(ben: dict, warnings: list):
+    """The beneficiary name/address and the bank name/address as box rows.
+    Returns (name_lines, country_left_out_of_name_lines, bank_lines, country_left_out_of_bank_lines)."""
+    name_lines, name_country = _sheet_lines(
+        name_and_address_lines(ben['beneficiary_name_address']), [w for _, w in BENEFICIARY_NAME_FIELDS],
+        'Beneficiary name & address', warnings, protect='all')
+    bank_lines, bank_country = _sheet_lines(
+        ben['beneficiary_bank_name_address'], [w for _, w in BENEFICIARY_BANK_FIELDS],
+        'Beneficiary bank name & address', warnings, comma_pack=True)
+    return name_lines, name_country, bank_lines, bank_country
+
+
+def check_beneficiaries(rows):
+    """For every beneficiary row (dicts), what the form layout had to do. Used by the app's fit check."""
+    report = []
+    for ben in rows:
+        notes: list = []
+        layout_beneficiary(ben, notes)
+        report.append({
+            'account': ben.get('beneficiary_account_no', ''),
+            'name': name_and_address_lines(ben.get('beneficiary_name_address', '')).split('\n')[0],
+            'fits as written': not notes,
+            'what changed / problem': ' | '.join(notes),
+        })
+    return report
 
 
 def _amount_plain(value) -> str:
@@ -231,12 +389,8 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
     amount = _amount_plain(user_input['amount'])
     form_date = _ddmmyyyy(form_dt)
 
-    # company name on the first line, the address from the second line
-    name_lines = _sheet_lines(name_and_address_lines(ben['beneficiary_name_address']),
-                              [w for _, w in BENEFICIARY_NAME_FIELDS],
-                              'Beneficiary name & address', warnings)
-    bank_lines = _sheet_lines(ben['beneficiary_bank_name_address'], [w for _, w in BENEFICIARY_BANK_FIELDS],
-                              'Beneficiary bank name & address', warnings, comma_pack=True)
+    # company name on the first line (never changed), the address from the second line
+    name_lines, name_country, bank_lines, bank_country = layout_beneficiary(ben, warnings)
 
     words = amount_in_words(user_input['amount'])
     # never cut the amount in words: if it does not fit the 36 boxes even without spaces,
@@ -255,7 +409,7 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
 
     ben_city = _given('beneficiary_city')
     ben_zip = _given('beneficiary_zip')
-    ben_country = _given('beneficiary_country')
+    ben_country = _given('beneficiary_country') or name_country
 
     f = {
         # ---- page 1 -------------------------------------------------------
@@ -283,7 +437,7 @@ def build_sbi_fields(user_input: dict, ben: dict, prod: dict, form_dt: date, exp
         'Text10': ben_city,
         'Text11': ben_zip,
         'Text12': ben_country,
-        'Text13': str(user_input.get('beneficiary_bank_country') or ben.get('beneficiary_bank_country') or '').strip(),
+        'Text13': str(user_input.get('beneficiary_bank_country') or ben.get('beneficiary_bank_country') or '').strip() or bank_country,
         'CCY': ccy,
         'Amount': _fit(amount, 16, 'Amount', warnings),
         'Amount to be remitted in words': words_fit,

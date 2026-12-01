@@ -167,9 +167,9 @@ def split_name_address(first_line: str):
     """
     text = re.sub(r'\s+', ' ', str(first_line or '')).strip()
     digit = re.search(r'(?:(?<=\s)|^)\S*\d\S*', text)
-    limit = digit.start() if digit and digit.start() > 0 else len(text)
-    ends = [m.end() for m in _LEGAL_SUFFIX.finditer(text) if m.end() <= limit + 1]
-    cut = ends[-1] if ends else (digit.start() if digit and digit.start() > 0 else len(text))
+    # the name ends at its first legal ending (LTD, INC, ...), even if a number appears inside the name
+    ends = [m.end() for m in _LEGAL_SUFFIX.finditer(text)]
+    cut = ends[0] if ends else (digit.start() if digit and digit.start() > 0 else len(text))
     name, address = text[:cut].strip(' ,;'), text[cut:].strip(' ,;')
     return name, address
 
@@ -182,3 +182,19 @@ def name_and_address_lines(value) -> str:
     name, address = split_name_address(lines[0])
     out = [name] + ([address] if address else []) + lines[1:]
     return '\n'.join(out)
+
+
+def strip_trailing_country(text: str):
+    """('4F Building, Shilong Town, Guangdong, China') -> ('4F Building, Shilong Town, Guangdong', 'CHINA').
+
+    Only a country at the very end is removed. The text is otherwise returned exactly as written.
+    """
+    original = str(text or '').rstrip()
+    body = re.sub(r'[\s,.;]+$', '', original)
+    for name in _COUNTRY_NAMES:
+        m = re.search(rf'(?:^|[\s,;])({re.escape(name)})$', body, re.IGNORECASE)
+        if m:
+            cut = m.start(1)
+            rest = body[:cut].rstrip(' ,;')
+            return rest, _CANONICAL[name]
+    return original, ''

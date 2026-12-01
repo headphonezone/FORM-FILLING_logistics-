@@ -10,7 +10,7 @@ import streamlit as st
 from docxtpl import DocxTemplate
 
 from address_parts import name_and_address_lines, parse_address
-from sbi_pdf import build_sbi_fields, fill_sbi_pdf
+from sbi_pdf import build_sbi_fields, check_beneficiaries, fill_sbi_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / 'templates'
@@ -351,6 +351,15 @@ def account_label(row):
 ben_df['_dropdown_label'] = ben_df.apply(account_label, axis=1)
 account_options = ben_df['_dropdown_label'].tolist()
 account_no_list = ben_df['beneficiary_account_no'].tolist()
+
+with st.expander('Check every beneficiary in the sheet against the SBI boxes'):
+    st.caption('Shows which beneficiaries need their address shortened (or cannot fit) on the new SBI form. '
+               'The company name is never changed.')
+    if st.button('Check beneficiaries', key='check_fit'):
+        fit_report = pd.DataFrame(check_beneficiaries(ben_df.to_dict('records')))
+        needs_attention = fit_report[~fit_report['fits as written']]
+        st.write(f'{len(fit_report)} beneficiaries checked - {len(needs_attention)} need attention.')
+        st.dataframe(needs_attention if len(needs_attention) else fit_report)
 
 PAYMENT_TERMS = ['100% in Advance', 'Credit', '50% in advance', '30% in advance', '70% in advance']
 payment_terms = st.selectbox('Payment Terms', PAYMENT_TERMS)
